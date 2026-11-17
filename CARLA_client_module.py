@@ -15,20 +15,6 @@ import os
 import signal
 import sys
 
-try:
-    sys.path.append(
-        glob.glob(
-            "../carla/dist/carla-*%d.%d-%s.egg"
-            % (
-                sys.version_info.major,
-                sys.version_info.minor,
-                "win-amd64" if os.name == "nt" else "linux-x86_64",
-            )
-        )[0]
-    )
-except IndexError:
-    pass
-
 import tkinter as tk
 
 import carla
@@ -64,14 +50,6 @@ def game_loop(args):
         else:
             sim_world = client.get_world()
             
-        # Disable rendering and set fixed time step
-
-        world_settings = sim_world.get_settings()
-        world_settings.no_rendering_mode = False
-        # fps = 30
-        # world_settings.fixed_delta_seconds = round(1/fps, 2) # Set FPS
-        sim_world.apply_settings(world_settings)
-
         if args.sync:
             original_settings = sim_world.get_settings()
             settings = sim_world.get_settings()
@@ -90,12 +68,12 @@ def game_loop(args):
             )
 
         display = pygame.display.set_mode(
-            (width / 2, height / 2), pygame.HWSURFACE | pygame.DOUBLEBUF
+            (width // 2, height // 2), pygame.HWSURFACE | pygame.DOUBLEBUF
         )
         display.fill((0, 0, 0))
         pygame.display.flip()
 
-        hud = HUD(width / 2, height / 2)
+        hud = HUD(width // 2, height // 2)
         world = World(sim_world, hud, args, can_bus)
         controller = KeyboardControl(world, args.autopilot)
 
@@ -197,7 +175,7 @@ def main():
         "--generation",
         metavar="G",
         default="2",
-        help='restrict to certain actor generation (values: "1","2","All" - default: "2")',
+        help='restrict to certain actor generation (values: "1","2", "3", "All" - default: "2")',
     )
     argparser.add_argument(
         "--rolename",

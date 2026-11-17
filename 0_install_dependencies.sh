@@ -9,15 +9,15 @@ Install all dependencies for the "Yes, CARLA CAN" platform.
 What this script does:
   1. Installs system packages via apt-get (can-utils, curl, wget, libvulkan1, mesa-vulkan-drivers)
   2. Checks for conda/Miniconda and offers to install it if absent
-  3. Creates the '${CONDA_ENV_NAME:-n4s_env}' conda environment with Python 3.9
+  3. Creates the '${CONDA_ENV_NAME:-n5s_env}' conda environment with Python 3.9
   4. Installs all Python packages from requirements.txt into the conda environment
-  5. Downloads (from Google Drive via gdown by default) and extracts CARLA 0.9.15 into the '${CARLA_FOLDER_NAME:-carla-0-9-15}/' folder
+  5. Downloads (from Google Drive via gdown by default) and extracts CARLA 0.9.16 into the '${CARLA_FOLDER_NAME:-carla-0-9-16}/' folder
 
 Options:
   -h, --help    Show this help message and exit
 
 Environment variables:
-  CARLA_FOLDER_NAME            Directory to install CARLA into (default: carla-0-9-15)
+  CARLA_FOLDER_NAME            Directory to install CARLA into (default: carla-0-9-16)
   DOWNLOAD_FROM_CARLA_GITHUB   Set to "true" to download CARLA from the original CARLA
                                 URL instead of our Google Drive mirror (default: false)
 EOF
@@ -30,11 +30,11 @@ for arg in "$@"; do
     esac
 done
 
-CARLA_FOLDER_NAME="${CARLA_FOLDER_NAME:-carla-0-9-15}"
+CARLA_FOLDER_NAME="${CARLA_FOLDER_NAME:-carla-0-9-16}"
 DOWNLOAD_FROM_CARLA_GITHUB="${DOWNLOAD_FROM_CARLA_GITHUB:-false}"
-CARLA_GDRIVE_FILE_ID="1mVSuwmbBpHo3igwZt3a11duBAconZjo4"
-CONDA_ENV_NAME="n4s_env"
-PYTHON_VERSION="3.9"
+CARLA_GDRIVE_FILE_ID="1X6ouuyTadRGiAJHr0NwqOFl4s2RoWVU_"
+CONDA_ENV_NAME="n6s_env"
+PYTHON_VERSION="3.13"
 
 echo "Installing \"Yes, CARLA CAN\" project dependencies..."
 
@@ -112,16 +112,16 @@ if [ ! -d "${CARLA_FOLDER_NAME}" ]; then
 
     echo "Downloading CARLA..."
     if [[ "${DOWNLOAD_FROM_CARLA_GITHUB,,}" == "true" ]]; then
-        wget https://tiny.carla.org/carla-0-9-15-linux
+        echo "Erro: Favor setar a opção DOWNLOAD_FROM_GITHUB para false e tentar novamente"
     else
-        conda run --live-stream -n "${CONDA_ENV_NAME}" gdown "https://drive.google.com/uc?id=${CARLA_GDRIVE_FILE_ID}" -O carla-0-9-15-linux
+        conda run --live-stream -n "${CONDA_ENV_NAME}" gdown "https://drive.google.com/uc?id=${CARLA_GDRIVE_FILE_ID}" -O carla-0-9-16-linux
     fi
 
     echo "Extracting CARLA..."
-    tar -xzvf carla-0-9-15-linux
+    tar -xzvf carla-0-9-16-linux
    
     # Remove o arquivo compactado para economizar espaço em disco
-    rm carla-0-9-15-linux
+    rm carla-0-9-16-linux
     
     cd ..
     echo "CARLA installed successfully!"

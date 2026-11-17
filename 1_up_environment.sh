@@ -1,7 +1,7 @@
 #!/bin/bash
 
-CARLA_FOLDER_NAME="${CARLA_FOLDER_NAME:-carla-0-9-15}"
-CONDA_ENV_NAME="${CONDA_ENV_NAME:-n4s_env}"
+CARLA_FOLDER_NAME="${CARLA_FOLDER_NAME:-carla-0-9-16}"
+CONDA_ENV_NAME="${CONDA_ENV_NAME:-n6s_env}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DBC_PATH="${DBC_PATH:-data/carla.dbc}"
 VCAN_INTERFACE="${VCAN_INTERFACE:-vcan0}"
@@ -32,8 +32,8 @@ Options:
                   If omitted, the client uses the map currently loaded by CARLA.
 
 Environment variables:
-  CARLA_FOLDER_NAME     Directory where CARLA is installed (default: carla-0-9-15)
-  CONDA_ENV_NAME        Conda environment to use (default: n4s_env)
+  CARLA_FOLDER_NAME     Directory where CARLA is installed (default: carla-0-9-16)
+  CONDA_ENV_NAME        Conda environment to use (default: n6s_env)
   DBC_PATH              DBC file path, overridden by --dbc if provided
   VCAN_INTERFACE        Virtual CAN interface name, overridden by --vcan if provided (default: vcan0)
   MAP                   CARLA map name, overridden by --map if provided
@@ -89,7 +89,7 @@ fi
 
 # Start CARLA simulator in the background
 echo "Starting CARLA simulator..."
-./${CARLA_FOLDER_NAME}/CarlaUE4.sh -RenderOffScreen -quality-level=Low -nosound 2>/dev/null &
+./${CARLA_FOLDER_NAME}/CarlaUE4.sh -RenderOffScreen -quality-level=Epic -nosound 2>/dev/null &
 
 echo "Setting up AVTP virtual network..."
 sudo bash "${AVTP_DIR}/setup.sh" --capture

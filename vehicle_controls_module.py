@@ -24,10 +24,12 @@ try:
         KMOD_SHIFT,
         K_a,
         K_d,
+        K_f,
         K_i,
         K_l,
         K_m,
         K_o,
+        K_p,
         K_q,
         K_s,
         K_w,
@@ -187,6 +189,20 @@ class KeyboardSenderControl(object):
                 elif self._control.manual_gear_shift and event.key == K_PERIOD:
                     self._control.gear = self._control.gear + 1
 
+                elif event.key == K_f:
+                    self._ackermann_enabled = not self._ackermann_enabled
+                elif event.key == K_p and not (pygame.key.get_mods() & KMOD_CTRL):
+                    self._autopilot_enabled = not self._autopilot_enabled
+                elif event.key == K_m:
+                    self._control.manual_gear_shift = not self._control.manual_gear_shift
+                    if self._control.manual_gear_shift and self._control.gear == 0:
+                        self._control.gear = 1
+
+        # Antes de chamar self._parse_vehicle_keys(...) no final de parse_events:
+        if not self._autopilot_enabled:
+            self._parse_vehicle_keys(pygame.key.get_pressed(), clock.get_time())
+            self._control.reverse = self._control.gear < 0
+            
         self._parse_vehicle_keys(pygame.key.get_pressed(), clock.get_time())
         self._control.reverse = self._control.gear < 0
 
