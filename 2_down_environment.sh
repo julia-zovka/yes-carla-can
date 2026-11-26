@@ -33,7 +33,7 @@ VCAN_INTERFACE="${VCAN_INTERFACE:-vcan0}"
 echo "Stopping vehicle controls module..."
 VEHICLE_CONTROLS_PID=$(pgrep -d ' ' -f "vehicle_controls_module.py")
 if [ -n "$VEHICLE_CONTROLS_PID" ]; then
-    kill $VEHICLE_CONTROLS_PID
+    sudo kill $VEHICLE_CONTROLS_PID
     echo "vehicle_controls_module (PID $VEHICLE_CONTROLS_PID) stopped."
 else
     echo "vehicle_controls_module process not found."
@@ -54,14 +54,14 @@ fi
 echo "Stopping CARLA client module..."
 CARLA_CLIENT_PID=$(pgrep -d ' ' -f "CARLA_client_module.py")
 if [ -n "$CARLA_CLIENT_PID" ]; then
-    kill $CARLA_CLIENT_PID
+    sudo kill $CARLA_CLIENT_PID
     echo "Waiting for CARLA_client_module (PID $CARLA_CLIENT_PID) to exit..."
     TIMEOUT=10
     ELAPSED=0
-    while kill -0 $CARLA_CLIENT_PID 2>/dev/null; do
+    while sudo kill -0 $CARLA_CLIENT_PID 2>/dev/null; do
         if [ $ELAPSED -ge $TIMEOUT ]; then
             echo "Timed out waiting; force-killing CARLA_client_module."
-            kill -9 $CARLA_CLIENT_PID 2>/dev/null
+            sudo kill -9 $CARLA_CLIENT_PID 2>/dev/null
             break
         fi
         sleep 0.2
@@ -74,13 +74,14 @@ fi
 
 
 # Stop AVTP Receiver (caso esteja a rodar em background ou num terminal)
-echo "Stopping AVTP receiver..."
-RECEIVER_PID=$(pgrep -d ' ' -f "receiver.py")
+echo "Stopping corrupted_node (AVTP MITM)..."
+RECEIVER_PID=$(pgrep -d ' ' -f "corrupted_node.py")
 if [ -n "$RECEIVER_PID" ]; then
-    kill $RECEIVER_PID 2>/dev/null || true
-    echo "AVTP receiver (PID $RECEIVER_PID) stopped."
+    # Lançado via "sudo -E ... &" no 1_up_environment.sh — precisa de sudo.
+    sudo kill $RECEIVER_PID 2>/dev/null || true
+    echo "corrupted_node (PID $RECEIVER_PID) stopped."
 else
-    echo "AVTP receiver process not found."
+    echo "corrupted_node process not found."
 fi
 
 

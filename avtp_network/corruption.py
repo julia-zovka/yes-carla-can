@@ -56,10 +56,9 @@ class CorruptionTester:
         (o espaçamento intra-frame é sub-ms; o espaçamento entre frames
         gira em torno de ~33ms).
     iframe_pkt_threshold : int
-    corrupt_whole_burst : bool
-        Se True, corrompe todo pacote da rajada a partir do momento em
-        que o limiar é cruzado (mais destrutivo — ataca o resto do
-        I-frame). Se False, corrompe só o pacote que cruzou o limiar.
+        Nº de pacotes na rajada a partir do qual ela é classificada como
+        I-frame. Cruzado o limiar, o pacote restante da rajada é
+        corrompido.
     warmup_bursts : int
         Rajadas iniciais ignoradas para o gatilho, pode ser útil pular 
         o primeiro I-frame do stream se não quiser corromper logo de cara).
@@ -67,7 +66,6 @@ class CorruptionTester:
     """
     gap_threshold: float = 0.004
     iframe_pkt_threshold: int = 150
-    corrupt_whole_burst: bool = True
     warmup_bursts: int = 30
     mode: CorruptionMode = CorruptionMode.SYNC_BYTE
     enabled: bool = True
@@ -139,21 +137,16 @@ class CorruptionTester:
             and self._current_burst_pkts >= self.iframe_pkt_threshold
         )
  
-        should_corrupt_this_pkt = False
-        if burst_is_candidate:
-            if not self._current_burst_flagged:
-                print(
-                    f"  [CORRUPT-TEST] Rajada #{self._burst_index} atingiu "
-                    f"{self._current_burst_pkts} pacotes (limiar={self.iframe_pkt_threshold}) "
-                    f"— classificada como I-FRAME, iniciando corrupção"
-                )
-            self._current_burst_flagged = True
-            should_corrupt_this_pkt = self.corrupt_whole_burst or (
-                self._current_burst_pkts == self.iframe_pkt_threshold
-            )
- 
-        if not should_corrupt_this_pkt:
+        if not burst_is_candidate:
             return ts_data, False
+
+        if not self._current_burst_flagged:
+            print(
+                f"  [CORRUPT-TEST] Rajada #{self._burst_index} atingiu "
+                f"{self._current_burst_pkts} pacotes (limiar={self.iframe_pkt_threshold}) "
+                f"— classificada como I-FRAME, iniciando corrupção"
+            )
+        self._current_burst_flagged = True
  
         ts_data, affected = self._apply_corruption(ts_data)
         self._event_count += 1
@@ -182,7 +175,6 @@ class CorruptionTester:
             f"  Modo                    : {self.mode.value}",
             f"  gap_threshold           : {self.gap_threshold * 1000:.1f} ms",
             f"  iframe_pkt_threshold    : {self.iframe_pkt_threshold} pacotes",
-            f"  corrupt_whole_burst     : {self.corrupt_whole_burst}",
             f"  Pacotes AVTP totais     : {self._packet_count}",
             f"  Rajadas (frames) vistas : {len(self._burst_sizes)}",
             f"  Eventos injetados       : {self._event_count}",
@@ -200,10 +192,6 @@ class CorruptionTester:
                 f"média={sum(self._burst_sizes)/len(self._burst_sizes):.1f}"
             )
         if self.events:
-            # Agrupa os eventos por rajada em vez de listar cada pacote
-            # individual (com corrupt_whole_burst=True, um único I-frame
-            # pode gerar centenas de eventos — um por rajada é suficiente
-            # para o relatório).
             by_burst: dict[int, list[CorruptionEvent]] = {}
             for e in self.events:
                 by_burst.setdefault(e.burst_index, []).append(e)

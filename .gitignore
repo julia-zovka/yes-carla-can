@@ -186,3 +186,4 @@ candump*
 
 output_stream*
 camera_autopilot.log
+corrupted_node.log

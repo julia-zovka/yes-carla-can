@@ -4,19 +4,25 @@ camera_autopilot.py — Autopilot baseado na imagem RECEBIDA (não no mundo)
 ==========================================================================
 Processo independente, roda no namespace de rede RAIZ (tem acesso ao
 vcan0). Substitui o Traffic Manager nativo do CARLA: em vez de decidir com
-estado privilegiado da simulação, decide com base na MESMA imagem que o
-receiver.py recebeu via AVTP — incluindo qualquer corrupção de teste
-aplicada em corruption.py.
+estado privilegiado da simulação, decide com base na imagem que chega pela
+REDE AVTP — este processo é um nó próprio da rede, ligado ao switch (br0)
+por um par veth dedicado (veth-a <-> veth-a-sw).
 
 Pipeline completo:
 
-    receiver.py [netns "receiver"]
-        recebe pacotes AVTP brutos, (opcional) corrompe e regrava no pacote
-            │  socket Unix, pacotes brutos com framing (4B tamanho + pacote)
-            │  (atravessa namespace de rede sem problema — namespace de
-            │  rede não isola filesystem/sockets Unix)
+    sensors/camera.py (CARLA_client_module.py) [netns raiz]
+        H.264 -> MPEG-TS -> pacotes AVTP, enviados por veth-s
+            │
             ▼
+    switch [netns "switch"] — bridge br0
+        o MAC de destino é multicast (91:e0:f0:00:fe:00), então a bridge
+        replica cada quadro pra TODAS as portas:
+            ├── veth-r-sw ──► veth-r  [netns "receiver"]  receiver.py (ffplay)
+            └── veth-a-sw ──► veth-a  [netns raiz]
+                                  │
+                                  ▼
     camera_autopilot.py [netns raiz]  ←── você está aqui
+        socket RAW (AF_PACKET, EtherType 0x22F0) em veth-a
         desempacota o AVTP do zero (parse_mpegts_stream_packet) → ts_data
         decodifica ts_data (PyAV) → frames
         detecção de faixa (OpenCV) → steer / throttle
@@ -29,18 +35,19 @@ Pipeline completo:
         can_network.recv_msg() decodifica de volta → apply_control()
         (zero mudança necessária aqui — já decodifica qualquer sender)
 
+Como o autopilot lê o que de fato trafega no switch, qualquer adulteração
+feita NA REDE (quadros injetados/alterados no br0) chega nele; 
+
 Liga/desliga pela tecla 'K' na janela do CARLA_client_module.py, que manda
 a mensagem CAN CAM_AUTOPILOT_ENABLE. Enquanto desligado, este processo só
 decodifica os frames (pra manter o estado de visão "aquecido") mas não
 manda nada no barramento.
 
-Uso:
-    PYTHONPATH=. "$CONDA_PREFIX/bin/python" camera_autopilot.py \\
-        --socket /tmp/yes_carla_can_cam.sock --vcan vcan0
+Uso (precisa de root por causa do socket RAW):
+    sudo -E PYTHONPATH=. "$CONDA_PREFIX/bin/python" camera_autopilot.py \\
+        --interface veth-a --vcan vcan0
 
-O receiver.py precisa ser lançado com:
-    ... avtp_network/receiver.py -i veth-r -o . \\
-        --cam-autopilot-socket /tmp/yes_carla_can_cam.sock
+A interface veth-a é criada por avtp_network/setup.sh.
 """
 from __future__ import annotations
 
@@ -49,7 +56,6 @@ import math
 import os
 import queue
 import socket
-import struct
 import threading
 import time
 import traceback
@@ -59,7 +65,7 @@ import cv2
 import av
 import carla
 
-from avtp_network.avtp import parse_mpegts_stream_packet
+from avtp_network.avtp import AVTP_ETHERTYPE, parse_mpegts_stream_packet
 from can_network.network import CAN_Network, VCAN_CHANNEL
 
 
@@ -98,13 +104,18 @@ RPC_POLL_DIVIDER = 3        # _update_waypoint_steer/_check_stuck rodam a cada N
 SIDE_PERSIST_FRAMES = 5     # frames seguidos sem detectar um lado em que ainda reusa a
                              # última posição conhecida DAQUELE lado
 
-MAX_RAW_PACKET_SIZE = 65536 # tamanho máx. de um pacote AVTP bruto framed vindo de receiver.py
+# ── Parâmetros da recepção AVTP direta (socket RAW na veth do autopilot) ──
+AVTP_MIN_PACKET_SIZE = 238  # Ethernet 14B + AVTP 24B + CIP 8B + SPH 4B + TS 188B
+AVTP_RECV_SIZE = 2048       # maior que qualquer quadro AVTP do projeto (MTU 1500)
+AVTP_RCVBUF = 16 * 1024 * 1024  # buffer de recepção no kernel — mesma folga do receiver.py
+AVTP_RECV_TIMEOUT = 0.5     # s — só pra thread de recepção conseguir checar o stop
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Autopilot baseado em imagem recebida via AVTP")
-    parser.add_argument("--socket", default="/tmp/yes_carla_can_cam.sock",
-                         help="Caminho do socket Unix onde este processo escuta o receiver.py")
+    parser.add_argument("-i", "--interface", default="veth-a",
+                         help="Interface de rede ligada ao switch (br0) por onde chega o "
+                              "stream AVTP (default: veth-a)")
     parser.add_argument("--dbc", default="data/carla.dbc", help="Caminho do arquivo DBC")
     parser.add_argument("--vcan", default=VCAN_CHANNEL, help=f"Interface CAN (default: {VCAN_CHANNEL})")
     parser.add_argument("--show-debug", action="store_true",
@@ -123,7 +134,9 @@ def parse_args():
 
 class CameraAutopilot:
     def __init__(self, args):
-        self.socket_path = args.socket
+        self.interface = args.interface
+        self.avtp_packets = 0
+        self.avtp_lost = 0
         self.show_debug = args.show_debug
         self.debug_image_path = args.debug_image_path
         self.running = True
@@ -394,77 +407,108 @@ class CameraAutopilot:
                 print(f"[camera_autopilot] Falha ao escrever frame de debug "
                       f"(ignorando, autopilot continua normal): {e}")
 
+    def _open_avtp_socket(self) -> socket.socket:
+        """Abre o socket RAW na veth do autopilot, filtrando pelo EtherType
+        AVTP (0x22F0) — """
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(AVTP_ETHERTYPE))
+        try:
+            sock.bind((self.interface, AVTP_ETHERTYPE))
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, AVTP_RCVBUF)
+            sock.settimeout(AVTP_RECV_TIMEOUT)
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
     def _decode_loop(self):
-        """Thread servidora: aceita a conexão do receiver.py e decodifica o stream continuamente."""
-        if os.path.exists(self.socket_path):
-            os.remove(self.socket_path)
-
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(self.socket_path)
-        srv.listen(1)
-        print(f"[camera_autopilot] Esperando receiver.py conectar em {self.socket_path} ...")
-
+        """Thread de percepção: escuta o stream AVTP direto na interface
+        ligada ao switch e decodifica continuamente. Se a interface ainda
+        não existe (setup.sh não rodou) ou cair, fica tentando reabrir; se
+        só o decoder quebrar (ex: stream corrompido), reinicia o decoder
+        reaproveitando o mesmo socket."""
+        sock = None
+        warned = False
         while self.running:
-            conn, _ = srv.accept()
-            print("[camera_autopilot] receiver.py conectado — decodificando stream.")
+            if sock is None:
+                try:
+                    sock = self._open_avtp_socket()
+                    warned = False
+                    print(f"[camera_autopilot] Escutando AVTP (EtherType 0x22F0) em "
+                          f"{self.interface} — decodificando stream.")
+                except OSError as e:
+                    if not warned:
+                        print(f"[camera_autopilot] Não consegui abrir socket RAW em "
+                              f"'{self.interface}' ({e}) — tentando de novo a cada 1s...")
+                        warned = True
+                    time.sleep(1.0)
+                    continue
+
+            sock_ok = True
             try:
-                self._decode_stream(conn)
+                sock_ok = self._decode_stream(sock)
             except Exception as e:
-                # Qualquer exceção aqui só significa "essa conexão acabou"
-                # (EOF, dados inválidos, conexão caída) — volta a aceitar.
+                # Qualquer exceção aqui só significa "o decoder parou" (dados
+                # inválidos, EOF do pipe) — reinicia o decoder.
                 print(f"[camera_autopilot] Stream encerrado/interrompido: {e}")
                 traceback.print_exc()
-            finally:
-                conn.close()
-            print("[camera_autopilot] Aguardando nova conexão do receiver.py...")
 
-    @staticmethod
-    def _recv_exact(conn: socket.socket, n: int) -> bytes | None:
-        """Lê exatamente n bytes do socket, ou None se a conexão fechou no meio."""
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = conn.recv(n - len(buf))
-            if not chunk:
-                return None
-            buf.extend(chunk)
-        return bytes(buf)
+            if not sock_ok:
+                print(f"[camera_autopilot] Interface {self.interface} caiu — reabrindo socket...")
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                sock = None
+            time.sleep(0.2)  # evita laço apertado se o decoder falhar em sequência
 
-    @classmethod
-    def _recv_framed_packet(cls, conn: socket.socket) -> bytes | None:
-        """Lê um pacote AVTP bruto framed (4B tamanho + payload) do socket —
-        contraparte de _cam_feed_loop em receiver.py."""
-        header = cls._recv_exact(conn, 4)
-        if header is None:
-            return None
-        (length,) = struct.unpack("!I", header)
-        if length == 0 or length > MAX_RAW_PACKET_SIZE:
-            return None
-        return cls._recv_exact(conn, length)
+        if sock is not None:
+            sock.close()
 
-    def _decode_stream(self, conn: socket.socket):
-        """receiver.py encaminha pacotes AVTP brutos framed (corrompidos ou
-        não) — o desempacotamento MPEG-TS (parse_mpegts_stream_packet) é
-        feito aqui. PyAV só lê um stream MPEG-TS contínuo, então uma thread
-        separada lê os pacotes do socket, desempacota cada um e escreve o
-        ts_data extraído num pipe; o PyAV lê do outro lado."""
+    def _decode_stream(self, sock: socket.socket) -> bool:
+        """Lê os quadros AVTP brutos direto da rede e desempacota o MPEG-TS
+        aqui (parse_mpegts_stream_packet). PyAV só lê um stream MPEG-TS
+        contínuo, então uma thread separada recebe os pacotes, desempacota
+        cada um e escreve o ts_data extraído num pipe; o PyAV lê do outro
+        lado. Retorna False se o socket deu erro (interface caiu) e precisa
+        ser reaberto; True se só o decoder terminou."""
         read_fd, write_fd = os.pipe()
         pipe_reader = os.fdopen(read_fd, "rb")
         pipe_writer = os.fdopen(write_fd, "wb")
         stop_unpack = threading.Event()
+        sock_failed = threading.Event()
+        last_seq = None
 
         def _unpack_loop():
+            nonlocal last_seq
             try:
-                while not stop_unpack.is_set():
-                    raw_pkt = self._recv_framed_packet(conn)
-                    if raw_pkt is None:
+                while not stop_unpack.is_set() and self.running:
+                    try:
+                        raw_pkt, _ = sock.recvfrom(AVTP_RECV_SIZE)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        sock_failed.set()
                         break
                     ts_data = parse_mpegts_stream_packet(raw_pkt)
                     if not ts_data:
                         continue  # sem sync byte (ex: corrompido) — descarta e segue
+
+                    # Perda de pacotes pelo sequence_num do AVTP (byte 16),
+                    # mesma conta do receiver.py — só contabiliza, sem logar
+                    # por pacote.
+                    seq = raw_pkt[16]
+                    if last_seq is not None:
+                        self.avtp_lost += (seq - last_seq - 1) & 0xFF
+                    last_seq = seq
+                    self.avtp_packets += 1
+                    if self.avtp_packets % 5000 == 0:
+                        print(f"[camera_autopilot] {time.strftime('%H:%M:%S')} "
+                              f"[RX AVTP] pacotes={self.avtp_packets} perdas={self.avtp_lost}")
+
                     try:
                         pipe_writer.write(ts_data)
                         pipe_writer.flush()
-                    except (BrokenPipeError, OSError):
+                    except (BrokenPipeError, OSError, ValueError):
                         break
             finally:
                 try:
@@ -500,7 +544,8 @@ class CameraAutopilot:
                 pipe_reader.close()
             except OSError:
                 pass
-            unpack_thread.join(timeout=1)
+            unpack_thread.join(timeout=2 * AVTP_RECV_TIMEOUT + 1)
+        return not sock_failed.is_set()
 
     # ------------------------------------------------------------------
     # Fallback de waypoint (CARLA RPC, só consulta — ver parse_args)

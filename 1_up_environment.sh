@@ -7,22 +7,30 @@ DBC_PATH="${DBC_PATH:-data/carla.dbc}"
 VCAN_INTERFACE="${VCAN_INTERFACE:-vcan0}"
 MAP="${MAP:-}"
 AVTP_DIR="${SCRIPT_DIR}/avtp_network"
-CAM_AUTOPILOT_SOCKET="${CAM_AUTOPILOT_SOCKET:-/tmp/yes_carla_can_cam.sock}"
+
+CAM_AUTOPILOT_IFACE="veth-a"
+CORRUPTED_NODE_RX="veth-s-cn"
+CORRUPTED_NODE_TX="veth-cn"
+
+WITH_AVTP=1   # --no-avtp desliga a rede AVTP/Ethernet (setup.sh, corrupted_node, camera_autopilot)
 
 usage() {
     cat <<EOF
-Usage: $0 [-h|--help] [--dbc <path>] [--vcan <name>] [--map <name>]
+Usage: $0 [-h|--help] [--dbc <path>] [--vcan <name>] [--map <name>] [--no-avtp]
 
 Start the "Yes, CARLA CAN" simulation environment.
 
 What this script does:
   1. Launches the CARLA simulator in headless, low-quality mode
-  2. Creates the virtual CAN bus (${VCAN_INTERFACE:-vcan0}) using the Linux kernel vcan module
-  3. Creates a second virtual CAN bus (vcan1) for the attacker and bridges them via can-gw
+  2. Creates the virtual AVTP network (namespaces, veths, bridge) and the
+     in-line corrupted_node — unless --no-avtp is given
+  3. Creates the virtual CAN bus (${VCAN_INTERFACE:-vcan0}) using the Linux kernel vcan module
+  4. Creates a second virtual CAN bus (vcan1) for the attacker and bridges them via can-gw
      so that candump labels attacker frames as 'R' and normal frames as 'T'
-  4. Waits 5 seconds for CARLA to initialise
-  5. Starts the CARLA client module (spawns the vehicle and sensors)
-  6. Starts the vehicle controls module (translates vehicle state into CAN frames)
+  5. Waits for CARLA to initialise
+  6. Starts the CARLA client module (spawns the vehicle and sensors)
+  7. Starts the vehicle controls module (translates vehicle state into CAN frames)
+  8. Starts the corrupted_node and the camera-based autopilot — unless --no-avtp is given
 
 Options:
   -h, --help      Show this help message and exit
@@ -31,6 +39,13 @@ Options:
   --vcan <name>   Name of the virtual CAN interface to create (default: vcan0)
   --map <name>    CARLA map to load in the client (e.g. Town01, Town10HD).
                   If omitted, the client uses the map currently loaded by CARLA.
+  --no-avtp       Skip the whole AVTP/Ethernet side: no avtp_network/setup.sh,
+                  no corrupted_node, no camera_autopilot. CARLA, the vcan bus
+                  and the vehicle controls module still come up normally.
+                  AVTP_ENABLED=0 is exported for CARLA_client_module.py, so
+                  sensors/camera.py's RGBCameraSensor skips opening veth-s
+                  and the MPEG-TS/AVTP encoder — it just shows the camera
+                  locally in Pygame, no crash.
 
 Environment variables:
   CARLA_FOLDER_NAME     Directory where CARLA is installed (default: carla-0-9-15)
@@ -49,6 +64,7 @@ while [[ $# -gt 0 ]]; do
         --dbc) DBC_PATH="$2"; shift 2 ;;
         --vcan) VCAN_INTERFACE="$2"; shift 2 ;;
         --map) MAP="$2"; shift 2 ;;
+        --no-avtp) WITH_AVTP=0; shift ;;
         *) echo "Unknown argument: $1"; usage; exit 1 ;;
     esac
 done
@@ -66,6 +82,12 @@ export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH:-}"
 # Exportado aqui (preservado por "sudo -E") para cobrir todos os processos
 # Python chamados abaixo.
 export SDL_AUDIODRIVER=dummy
+
+# Avisa o CARLA_client_module.py (e, por tabela, sensors/camera.py) se a
+# rede AVTP está de pé ou não, via --no-avtp acima. RGBCameraSensor lê isso
+# pra decidir se abre veth-s e manda o stream MPEG-TS/AVTP, ou se só exibe
+# a câmera localmente no Pygame. Exportado aqui (preservado por "sudo -E").
+export AVTP_ENABLED=$WITH_AVTP
 
 # Resolve Conda Python binary dynamically (no hardcoded user paths)
 if [[ -n "${CONDA_PREFIX}" && "${CONDA_DEFAULT_ENV}" == "${CONDA_ENV_NAME}" ]]; then
@@ -106,14 +128,18 @@ echo "Starting CARLA simulator..."
 # background, ele ficaria disputando a entrada do terminal.
 ./${CARLA_FOLDER_NAME}/CarlaUE4.sh -RenderOffScreen -quality-level=Low -nosound < /dev/null &
 
-echo "Setting up AVTP virtual network..."
-sudo bash "${AVTP_DIR}/setup.sh" --capture
+if [[ $WITH_AVTP -eq 1 ]]; then
+    echo "Setting up AVTP virtual network..."
+    sudo bash "${AVTP_DIR}/setup.sh" --capture
 
-# 3. Mover a ponta veth-s para o Host (permite ao CARLA rodar no Host com acesso ao AVTP L2)
-echo "Exposing AVTP sender interface to Host..."
-sudo ip netns exec sender ip link set veth-s netns 1
-sleep 1
-sudo ip link set dev veth-s up
+    # 3. Mover a ponta veth-s para o Host (permite ao CARLA rodar no Host com acesso ao AVTP L2)
+    echo "Exposing AVTP sender interface to Host..."
+    sudo ip netns exec sender ip link set veth-s netns 1
+    sleep 1
+    sudo ip link set dev veth-s up
+else
+    echo "--no-avtp: pulando a rede AVTP (setup.sh, corrupted_node, camera_autopilot)."
+fi
 
 
 echo "Setting up virtual CAN bus..."
@@ -167,17 +193,44 @@ fi
 echo ""
 echo "======================================================================"
 echo " INFRAESTRUTURA DE REDE E CARLA PRONTOS!"
-echo " Agora, abra OUTRO terminal e inicie o RECEIVER:"
-echo ""
-echo "   xhost +local:sudo "
-echo ""
-echo ""
-echo "   sudo -E DISPLAY=\$DISPLAY PYTHONPATH=. ip netns exec receiver \"\$CONDA_PREFIX/bin/python\" avtp_network/receiver.py -i veth-r -o . --cam-autopilot-socket ${CAM_AUTOPILOT_SOCKET}"
-echo ""
+if [[ $WITH_AVTP -eq 1 ]]; then
+    echo " O corrupted_node sobe automaticamente logo abaixo, já com --display"
+    echo " (em pass-through até você ligar o ataque com SIGUSR1)."
+else
+    echo " --no-avtp: corrupted_node e camera_autopilot NÃO vão subir."
+fi
 echo "======================================================================"
 
-read -p "Pressione [ENTER] AQUI após iniciar o receiver para subir os clientes do CARLA..." < /dev/tty
+if [[ $WITH_AVTP -eq 1 ]]; then
+    # O corrupted_node sobe como root (sudo -E) e abre uma janela ffplay
+    # (--display já está fixo na chamada abaixo) — sem isto, o X recusa a
+    # conexão de um processo rodando como outro usuário. Silencioso e sem
+    # travar o script se não houver ambiente gráfico (ex: rodando headless/SSH
+    # sem X, ou comando xhost ausente): nesse caso o corrupted_node continua
+    # funcionando normalmente, só a janela do ffplay é que nunca abre.
+    if command -v xhost >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
+        xhost +local:sudo >/dev/null 2>&1 \
+            && echo "  [i] xhost +local:sudo aplicado (janela do ffplay liberada para o root)." \
+            || echo "  [!] 'xhost +local:sudo' falhou — a janela do ffplay pode não abrir."
+    else
+        echo "  [i] Sem DISPLAY/xhost disponível — seguindo sem liberar janela gráfica."
+    fi
+fi
 
+
+if [[ $WITH_AVTP -eq 1 ]]; then
+    # corrupted_node primeiro: ele é o ÚNICO caminho do sender até o switch,
+    # então precisa estar de pé antes de a câmera começar a enviar. Sobe em
+    # pass-through (sem --corrupt); ligue o ataque depois com: sudo kill -USR1 <pid>.
+    echo "Starting corrupted_node (MITM em linha, pass-through até SIGUSR1)..."
+    CORRUPTED_NODE_LOG="${SCRIPT_DIR}/avtp_network/logs/corrupted_node.log"
+    echo "  [i] Log do corrupted_node em: ${CORRUPTED_NODE_LOG}"
+    sudo -E "${PYTHON_EXEC}" -u "${SCRIPT_DIR}/avtp_network/corrupted_node.py" \
+        -i "${CORRUPTED_NODE_RX}" -o "${CORRUPTED_NODE_TX}" --display \
+        --corrupt-mode syncbyte \
+        < /dev/null > "${CORRUPTED_NODE_LOG}" 2>&1 &
+    echo "  [i] Para ligar/desligar o ataque: sudo kill -USR1 \$(pgrep -f corrupted_node.py)"
+fi
 
 # Executar os módulos Python no Host
 echo "Starting CARLA client module..."
@@ -186,11 +239,15 @@ sudo -E "${PYTHON_EXEC}" "${SCRIPT_DIR}/CARLA_client_module.py" "${CLIENT_ARGS[@
 echo "Starting vehicle controls module..."
 sudo "${PYTHON_EXEC}" "${SCRIPT_DIR}/vehicle_controls_module.py" --dbc "${DBC_PATH}" --vcan "${VCAN_INTERFACE}" &
 
-echo "Starting camera-based autopilot (desligado até a tecla 'K')..."
-CAM_AUTOPILOT_LOG="${SCRIPT_DIR}/camera_autopilot.log"
-echo "  [i] Log do camera_autopilot em: ${CAM_AUTOPILOT_LOG}"
-sudo -E "${PYTHON_EXEC}" -u "${SCRIPT_DIR}/camera_autopilot.py" --show-debug\
-    --socket "${CAM_AUTOPILOT_SOCKET}" --dbc "${DBC_PATH}" --vcan "${VCAN_INTERFACE}" \
-    < /dev/null > "${CAM_AUTOPILOT_LOG}" 2>&1 &
+if [[ $WITH_AVTP -eq 1 ]]; then
+    echo "Starting camera-based autopilot (desligado até a tecla 'K')..."
+    CAM_AUTOPILOT_LOG="${SCRIPT_DIR}/avtp_network/logs/camera_autopilot.log"
+    echo "  [i] Log do camera_autopilot em: ${CAM_AUTOPILOT_LOG}"
+    sudo -E "${PYTHON_EXEC}" -u "${SCRIPT_DIR}/camera_autopilot.py" --show-debug \
+        --interface "${CAM_AUTOPILOT_IFACE}" --dbc "${DBC_PATH}" --vcan "${VCAN_INTERFACE}" \
+        < /dev/null > "${CAM_AUTOPILOT_LOG}" 2>&1 &
+else
+    echo "Skipping camera-based autopilot (--no-avtp)."
+fi
 
 echo "Environment is completely up!"

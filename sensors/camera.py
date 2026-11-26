@@ -144,28 +144,41 @@ class RGBCameraSensor(object):
         self.array = None            # numpy (H, W, 3) uint8 RGB, updated each frame
         self.recording = False       # set True to auto-save every frame to disk
 
-        self.enabled = True  # Flag de controle
+        self.enabled = True  # Flag de controle (liga/desliga em runtime via toggle_camera)
 
+        # AVTP pode ser desligado inteiramente via variável de ambiente
+        # AVTP_ENABLED=0 (setada pelo 1_up_environment.sh quando roda com
+        # --no-avtp). Nesse caso a câmera continua funcionando normalmente
+        # pro Pygame, só não tenta abrir a interface/socket nem monta o
+        # encoder MPEG-TS — evita o sys.exit(1) de get_if_hwaddr quando a
+        # rede AVTP (veth-s) nem existe.
+        self.avtp_enabled = os.environ.get("AVTP_ENABLED", "1") not in ("0", "false", "False", "")
 
         # ── Configurações de Rede AVTP ───────────────────────────────────────
         self.interface = interface
         self.stream_id = int(stream_id, 16)
-        self.ts_encoder = MPEGTSStreamEncoder(width=self.IMAGE_WIDTH,height=self.IMAGE_HEIGHT,fps=30,pid=0x18) # 24 muah
+        self.ts_encoder = None
+        self.sock = None
+        self.src_mac = None
 
-        try:
-            self.src_mac = get_if_hwaddr(self.interface)
-        except Exception as exc:
-            print(f"[!] Erro ao ler MAC da interface '{self.interface}': {exc}")
-            sys.exit(1)
+        if self.avtp_enabled:
+            self.ts_encoder = MPEGTSStreamEncoder(width=self.IMAGE_WIDTH,height=self.IMAGE_HEIGHT,fps=30,pid=0x18) # 24 muah
 
-        try:
-            self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
-            self.sock.bind((self.interface, 0))
-        except Exception as e:
-            print(f"[!] Erro ao abrir RAW Socket na interface '{self.interface}': {e}")
-            self.sock = None
+            try:
+                self.src_mac = get_if_hwaddr(self.interface)
+            except Exception as exc:
+                print(f"[!] Erro ao ler MAC da interface '{self.interface}': {exc}")
+                sys.exit(1)
 
-        
+            try:
+                self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+                self.sock.bind((self.interface, 0))
+            except Exception as e:
+                print(f"[!] Erro ao abrir RAW Socket na interface '{self.interface}': {e}")
+                self.sock = None
+        else:
+            print("[i] AVTP_ENABLED=0 — câmera RGB rodando só com exibição local no Pygame (sem streaming de rede).")
+
         # Contadores do AVTP
         self.seq_counter = 0     # AVTP sequence_num (wraps at 255)
         self.frames_sent = 0
@@ -281,6 +294,9 @@ class RGBCameraSensor(object):
             rgb_array = array[:, :, :3][:, :, ::-1]
             self.array = rgb_array
 
+        # Se o AVTP estiver desligado (AVTP_ENABLED=0), para aqui
+        if not self.avtp_enabled:
+            return
 
         # Codifica para o Padrão MPEG-TS ISO/IEC 13818-1 (Blocos de 192 Bytes)
         ts_stream_bytes = self.ts_encoder.encode_frame_to_ts_blocks(bgra_array)
