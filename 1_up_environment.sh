@@ -188,6 +188,9 @@ if [[ -n "${MAP}" ]]; then
     echo "Requesting CARLA map: ${MAP}"
     CLIENT_ARGS+=(--map "${MAP}")
 fi
+if [[ "${WITH_AVTP}" -eq 1 ]]; then
+    CLIENT_ARGS+=(--avtp)
+fi
 
 # Executar os módulos Python no Host com sudo -E (Acesso a vcan0 + veth-s Socket RAW + localhost)
 echo ""
@@ -197,7 +200,7 @@ if [[ $WITH_AVTP -eq 1 ]]; then
     echo " O corrupted_node sobe automaticamente logo abaixo, já com --display"
     echo " (em pass-through até você ligar o ataque com SIGUSR1)."
 else
-    echo " --no-avtp: corrupted_node e camera_autopilot NÃO vão subir."
+    echo " Sem --avtp: corrupted_node e camera_autopilot NÃO vão subir."
 fi
 echo "======================================================================"
 
