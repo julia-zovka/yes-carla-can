@@ -12,25 +12,25 @@ CAM_AUTOPILOT_IFACE="veth-a"
 CORRUPTED_NODE_RX="veth-s-cn"
 CORRUPTED_NODE_TX="veth-cn"
 
-WITH_AVTP=1   # --no-avtp desliga a rede AVTP/Ethernet (setup.sh, corrupted_node, camera_autopilot)
+WITH_AVTP=0   # --avtp liga a rede AVTP/Ethernet (setup.sh, corrupted_node, camera_autopilot)
 
 usage() {
     cat <<EOF
-Usage: $0 [-h|--help] [--dbc <path>] [--vcan <name>] [--map <name>] [--no-avtp]
+Usage: $0 [-h|--help] [--dbc <path>] [--vcan <name>] [--map <name>] [--avtp]
 
 Start the "Yes, CARLA CAN" simulation environment.
 
 What this script does:
   1. Launches the CARLA simulator in headless, low-quality mode
   2. Creates the virtual AVTP network (namespaces, veths, bridge) and the
-     in-line corrupted_node — unless --no-avtp is given
+     in-line corrupted_node — if --avtp is given
   3. Creates the virtual CAN bus (${VCAN_INTERFACE:-vcan0}) using the Linux kernel vcan module
   4. Creates a second virtual CAN bus (vcan1) for the attacker and bridges them via can-gw
      so that candump labels attacker frames as 'R' and normal frames as 'T'
   5. Waits for CARLA to initialise
   6. Starts the CARLA client module (spawns the vehicle and sensors)
   7. Starts the vehicle controls module (translates vehicle state into CAN frames)
-  8. Starts the corrupted_node and the camera-based autopilot — unless --no-avtp is given
+  8. Starts the corrupted_node and the camera-based autopilot — if --avtp is given
 
 Options:
   -h, --help      Show this help message and exit
@@ -39,8 +39,8 @@ Options:
   --vcan <name>   Name of the virtual CAN interface to create (default: vcan0)
   --map <name>    CARLA map to load in the client (e.g. Town01, Town10HD).
                   If omitted, the client uses the map currently loaded by CARLA.
-  --no-avtp       Skip the whole AVTP/Ethernet side: no avtp_network/setup.sh,
-                  no corrupted_node, no camera_autopilot. CARLA, the vcan bus
+  --avtp          Enable the AVTP/Ethernet side: run avtp_network/setup.sh,
+                  start corrupted_node and camera_autopilot. CARLA, the vcan bus
                   and the vehicle controls module still come up normally.
                   AVTP_ENABLED=0 is exported for CARLA_client_module.py, so
                   sensors/camera.py's RGBCameraSensor skips opening veth-s
@@ -64,7 +64,7 @@ while [[ $# -gt 0 ]]; do
         --dbc) DBC_PATH="$2"; shift 2 ;;
         --vcan) VCAN_INTERFACE="$2"; shift 2 ;;
         --map) MAP="$2"; shift 2 ;;
-        --no-avtp) WITH_AVTP=0; shift ;;
+        --avtp) WITH_AVTP=1; shift ;;
         *) echo "Unknown argument: $1"; usage; exit 1 ;;
     esac
 done
@@ -84,7 +84,7 @@ export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH:-}"
 export SDL_AUDIODRIVER=dummy
 
 # Avisa o CARLA_client_module.py (e, por tabela, sensors/camera.py) se a
-# rede AVTP está de pé ou não, via --no-avtp acima. RGBCameraSensor lê isso
+# rede AVTP está de pé ou não, via --avtp acima. RGBCameraSensor lê isso
 # pra decidir se abre veth-s e manda o stream MPEG-TS/AVTP, ou se só exibe
 # a câmera localmente no Pygame. Exportado aqui (preservado por "sudo -E").
 export AVTP_ENABLED=$WITH_AVTP
@@ -226,7 +226,7 @@ if [[ $WITH_AVTP -eq 1 ]]; then
     CORRUPTED_NODE_LOG="${SCRIPT_DIR}/avtp_network/logs/corrupted_node.log"
     echo "  [i] Log do corrupted_node em: ${CORRUPTED_NODE_LOG}"
     sudo -E "${PYTHON_EXEC}" -u "${SCRIPT_DIR}/avtp_network/corrupted_node.py" \
-        -i "${CORRUPTED_NODE_RX}" -o "${CORRUPTED_NODE_TX}" --display \
+        -i "${CORRUPTED_NODE_RX}" -o "${CORRUPTED_NODE_TX}" --display --replay-capture\
         --corrupt-mode syncbyte \
         < /dev/null > "${CORRUPTED_NODE_LOG}" 2>&1 &
     echo "  [i] Para ligar/desligar o ataque: sudo kill -USR1 \$(pgrep -f corrupted_node.py)"

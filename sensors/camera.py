@@ -147,8 +147,8 @@ class RGBCameraSensor(object):
         self.enabled = True  # Flag de controle (liga/desliga em runtime via toggle_camera)
 
         # AVTP pode ser desligado inteiramente via variável de ambiente
-        # AVTP_ENABLED=0 (setada pelo 1_up_environment.sh quando roda com
-        # --no-avtp). Nesse caso a câmera continua funcionando normalmente
+        # AVTP_ENABLED=1 (setada pelo 1_up_environment.sh quando roda com
+        # --avtp). Nesse caso a câmera continua funcionando normalmente
         # pro Pygame, só não tenta abrir a interface/socket nem monta o
         # encoder MPEG-TS — evita o sys.exit(1) de get_if_hwaddr quando a
         # rede AVTP (veth-s) nem existe.
