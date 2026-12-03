@@ -11,23 +11,20 @@ What this script does:
   2. Stops the CARLA client module (waits up to 10 seconds for a clean exit)
   3. Stops the CARLA simulator
   4. Removes the vxcan bridge (can-gw routes, vcan1)
-  5. Removes the virtual CAN bus (vcan0) and unloads the vcan/can-gw kernel modules
+  5. Stops the CAN recorder (candump) of the current run
+  6. Removes the virtual CAN bus (vcan0) and unloads the vcan/can-gw kernel modules
+  7. Tears down the AVTP virtual network (and its packet ca
 
 Options:
   -h, --help    Show this help message and exit
 EOF
 }
 
-for arg in "$@"; do
-    case "$arg" in
-        -h|--help) usage; exit 0 ;;
-        *) echo "Unknown argument: $arg"; usage; exit 1 ;;
-    esac
-done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AVTP_DIR="${SCRIPT_DIR}/avtp_network"
 VCAN_INTERFACE="${VCAN_INTERFACE:-vcan0}"
+LOGS_DIR="${SCRIPT_DIR}/traffic_logs"
 
 # Stop vehicle controls module
 echo "Stopping vehicle controls module..."
@@ -73,7 +70,7 @@ else
 fi
 
 
-# Stop AVTP Receiver (caso esteja a rodar em background ou num terminal)
+# Stop AVTP MITM (caso esteja a rodar em background ou num terminal)
 echo "Stopping corrupted_node (AVTP MITM)..."
 RECEIVER_PID=$(pgrep -d ' ' -f "corrupted_node.py")
 if [ -n "$RECEIVER_PID" ]; then
@@ -94,6 +91,21 @@ if [ -n "$CARLA_PID" ]; then
     echo "CARLA (PID $CARLA_PID) stopped."
 else
     echo "CARLA process not found."
+fi
+
+
+# Stop the CAN recorder before removing the bus
+echo "Stopping CAN recorder..."
+if [ -f "${LOGS_DIR}/.candump.pid" ]; then
+    CANDUMP_PID=$(cat "${LOGS_DIR}/.candump.pid")
+    if sudo kill "$CANDUMP_PID" 2>/dev/null; then
+        echo "candump (PID $CANDUMP_PID) stopped."
+    else
+        echo "candump process not found."
+    fi
+    rm -f "${LOGS_DIR}/.candump.pid"
+else
+    echo "candump pid file not found."
 fi
 
 # Bring virtual CAN bus down
@@ -117,6 +129,11 @@ else
     sudo ip netns delete sender 2>/dev/null || true
     sudo ip netns delete receiver 2>/dev/null || true
     sudo ip netns delete switch 2>/dev/null || true
+fi
+
+
+if [ -f "${LOGS_DIR}/.current_run" ]; then
+    echo "Logs for this run: $(cat "${LOGS_DIR}/.current_run")"
 fi
 
 echo "Environment is down!"

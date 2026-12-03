@@ -7,6 +7,7 @@ DBC_PATH="${DBC_PATH:-data/carla.dbc}"
 VCAN_INTERFACE="${VCAN_INTERFACE:-vcan0}"
 MAP="${MAP:-}"
 AVTP_DIR="${SCRIPT_DIR}/avtp_network"
+LOGS_DIR="${SCRIPT_DIR}/traffic_logs"
 
 CAM_AUTOPILOT_IFACE="veth-a"
 CORRUPTED_NODE_RX="veth-s-cn"
@@ -31,6 +32,11 @@ What this script does:
   6. Starts the CARLA client module (spawns the vehicle and sensors)
   7. Starts the vehicle controls module (translates vehicle state into CAN frames)
   8. Starts the corrupted_node and the camera-based autopilot — if --avtp is given
+
+Every run writes its logs to traffic_logs/run_<YYYY-mm-dd_HHMMSS>/:
+  can.log        candump of the main CAN bus (always)
+  avtp.pcap      AVTP frames captured on the virtual switch (--avtp only)
+  tcpdump.log    tcpdump messages (--avtp only)
 
 Options:
   -h, --help      Show this help message and exit
@@ -128,9 +134,16 @@ echo "Starting CARLA simulator..."
 # background, ele ficaria disputando a entrada do terminal.
 ./${CARLA_FOLDER_NAME}/CarlaUE4.sh -RenderOffScreen -quality-level=Low -nosound < /dev/null &
 
+# Per-run log folder (CAN + AVTP logs of the same run live together)
+RUN_DIR="${LOGS_DIR}/run_$(date +%Y-%m-%d_%H:%M:%S)"
+mkdir -p "${RUN_DIR}"
+echo "${RUN_DIR}" > "${LOGS_DIR}/.current_run"
+echo "Logs for this run: ${RUN_DIR}"
+
+
 if [[ $WITH_AVTP -eq 1 ]]; then
     echo "Setting up AVTP virtual network..."
-    sudo bash "${AVTP_DIR}/setup.sh" --capture
+    sudo bash "${AVTP_DIR}/setup.sh" --capture --capture-dir "${RUN_DIR}"
 
     # 3. Mover a ponta veth-s para o Host (permite ao CARLA rodar no Host com acesso ao AVTP L2)
     echo "Exposing AVTP sender interface to Host..."
@@ -156,6 +169,10 @@ sudo ip link add dev vcan1 type vcan 2>/dev/null || true
 sudo ip link set up vcan1 2>/dev/null || true
 sudo cangw -A -s vcan1 -d "${VCAN_INTERFACE}" -e 2>/dev/null || true
 sudo cangw -A -s "${VCAN_INTERFACE}" -d vcan1 -e 2>/dev/null || true
+
+echo "Recording CAN traffic on ${VCAN_INTERFACE} -> ${RUN_DIR}/can.log"
+candump -x "${VCAN_INTERFACE}" -f "${RUN_DIR}/can.log" &
+echo $! > "${LOGS_DIR}/.candump.pid"
 
 
 
@@ -254,3 +271,4 @@ else
 fi
 
 echo "Environment is completely up!"
+echo "Logs for this run: ${RUN_DIR}"
