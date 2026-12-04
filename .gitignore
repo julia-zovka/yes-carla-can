@@ -178,6 +178,11 @@ pyrightconfig.json
 carla-0-9-15/**
 carla-0-9-15.tar.gz
 
+carla-0-9-16/**
+carla-0-9-16.tar.gz
+AdditionalMaps_0.9.16.tar.gz
+carla-0.9.16-*.whl
+
 
 _out/
 _out (copy)/
