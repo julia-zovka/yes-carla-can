@@ -34,7 +34,7 @@ CARLA_FOLDER_NAME="${CARLA_FOLDER_NAME:-carla-0-9-16}"
 DOWNLOAD_FROM_CARLA_GITHUB="${DOWNLOAD_FROM_CARLA_GITHUB:-false}"
 CARLA_GDRIVE_FILE_ID="1X6ouuyTadRGiAJHr0NwqOFl4s2RoWVU_"
 CONDA_ENV_NAME="n6s_env"
-PYTHON_VERSION="3.13"
+PYTHON_VERSION="3.12"
 
 echo "Installing \"Yes, CARLA CAN\" project dependencies..."
 
@@ -125,6 +125,13 @@ if [ ! -d "${CARLA_FOLDER_NAME}" ]; then
     
     cd ..
     echo "CARLA installed successfully!"
+
+    # ------------------------------------------------------------------
+    # 5. Install CARLA Python API into the Conda environment
+    # ------------------------------------------------------------------
+    echo "Installing CARLA Python API into '${CONDA_ENV_NAME}'..."
+    conda run -n "${CONDA_ENV_NAME}" pip install ./${CARLA_FOLDER_NAME}/PythonAPI/carla-0.9.16-cp312-cp312-manylinux_2_31_x86_64.whl
+
 else
     echo "CARLA already installed in folder '${CARLA_FOLDER_NAME}'. Skipping download."
 fi
