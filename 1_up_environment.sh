@@ -5,11 +5,12 @@ CONDA_ENV_NAME="${CONDA_ENV_NAME:-n4s_env}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DBC_PATH="${DBC_PATH:-data/carla.dbc}"
 VCAN_INTERFACE="${VCAN_INTERFACE:-vcan0}"
+MAP="${MAP:-}"
 AVTP_DIR="${SCRIPT_DIR}/avtp_network"
 
 usage() {
     cat <<EOF
-Usage: $0 [-h|--help] [--dbc <path>]
+Usage: $0 [-h|--help] [--dbc <path>] [--vcan <name>] [--map <name>]
 
 Start the "Yes, CARLA CAN" simulation environment.
 
@@ -27,12 +28,15 @@ Options:
   --dbc <path>    Path to the DBC file defining the virtual CAN network schema
                   (default: data/carla.dbc)
   --vcan <name>   Name of the virtual CAN interface to create (default: vcan0)
+  --map <name>    CARLA map to load in the client (e.g. Town01, Town10HD).
+                  If omitted, the client uses the map currently loaded by CARLA.
 
 Environment variables:
   CARLA_FOLDER_NAME     Directory where CARLA is installed (default: carla-0-9-15)
   CONDA_ENV_NAME        Conda environment to use (default: n4s_env)
   DBC_PATH              DBC file path, overridden by --dbc if provided
   VCAN_INTERFACE        Virtual CAN interface name, overridden by --vcan if provided (default: vcan0)
+  MAP                   CARLA map name, overridden by --map if provided
   VK_ICD_FILENAMES      Force a specific Vulkan ICD file (skips auto-detection)
 EOF
 }
@@ -43,6 +47,7 @@ while [[ $# -gt 0 ]]; do
         -h|--help) usage; exit 0 ;;
         --dbc) DBC_PATH="$2"; shift 2 ;;
         --vcan) VCAN_INTERFACE="$2"; shift 2 ;;
+        --map) MAP="$2"; shift 2 ;;
         *) echo "Unknown argument: $1"; usage; exit 1 ;;
     esac
 done
@@ -119,11 +124,33 @@ sudo cangw -A -s "${VCAN_INTERFACE}" -d vcan1 -e 2>/dev/null || true
 echo "Waiting for CARLA to start..."
 sleep 5
 
-# Executar os módulos Python no Host com sudo -E (Acesso a vcan0 + veth-s Socket RAW + localhost)
+# Executa os módulos Python no Host com privilégios para o Scapy
 echo "Starting CARLA client module..."
-sudo -E "${PYTHON_EXEC}" "${SCRIPT_DIR}/CARLA_client_module.py" --vcan "${VCAN_INTERFACE}" &
+CLIENT_ARGS=(--vcan "${VCAN_INTERFACE}")
+if [[ -n "${MAP}" ]]; then
+    echo "Requesting CARLA map: ${MAP}"
+    CLIENT_ARGS+=(--map "${MAP}")
+fi
+
+# Executar os módulos Python no Host com sudo -E (Acesso a vcan0 + veth-s Socket RAW + localhost)
+echo ""
+echo "======================================================================"
+echo " INFRAESTRUTURA DE REDE E CARLA PRONTOS!"
+echo " Agora, abra OUTRO terminal e inicie o RECEIVER:"
+echo ""
+echo "   xhost +local:sudo "
+echo ""
+echo ""
+echo "   sudo -E DISPLAY=\$DISPLAY PYTHONPATH=. ip netns exec receiver \"\$CONDA_PREFIX/bin/python\" avtp_network/receiver.py -i veth-r -o ."
+echo ""
+echo "======================================================================"
+read -p "Pressione [ENTER] AQUI após iniciar o receiver para subir os clientes do CARLA..."
+
+# Executar os módulos Python no Host
+echo "Starting CARLA client module..."
+sudo -E "${PYTHON_EXEC}" "${SCRIPT_DIR}/CARLA_client_module.py" "${CLIENT_ARGS[@]}" &
 
 echo "Starting vehicle controls module..."
-sudo -E "${PYTHON_EXEC}" "${SCRIPT_DIR}/vehicle_controls_module.py" --dbc "${DBC_PATH}" --vcan "${VCAN_INTERFACE}" &
+sudo "${PYTHON_EXEC}" "${SCRIPT_DIR}/vehicle_controls_module.py" --dbc "${DBC_PATH}" --vcan "${VCAN_INTERFACE}" &
 
-echo "Environment is up!"
+echo "Environment is completely up!"

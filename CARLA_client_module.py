@@ -57,8 +57,15 @@ def game_loop(args):
         client = carla.Client(args.host, args.port)
         client.set_timeout(2000.0)
 
-        # Rendering must be enabled for the RGB camera sensor to produce frames.
-        sim_world = client.get_world()
+        # Load the requested map (if any) before grabbing the world.
+        if args.map:
+            logging.info("Loading map %s ...", args.map)
+            sim_world = client.load_world(args.map)
+        else:
+            sim_world = client.get_world()
+            
+        # Disable rendering and set fixed time step
+
         world_settings = sim_world.get_settings()
         world_settings.no_rendering_mode = False
         # fps = 30
@@ -108,10 +115,13 @@ def game_loop(args):
             world.render(display)
             can_display.render(display)
             # Render PiP last so it sits above all other overlays.
+            
             if world.rgb_camera_sensor is not None:
+
                 disp_w, disp_h = display.get_size()
-                pip_w = world.rgb_camera_sensor.IMAGE_WIDTH
-                pip_h = world.rgb_camera_sensor.IMAGE_HEIGHT
+              
+                pip_w = world.rgb_camera_sensor.DISPLAY_WIDTH
+                pip_h = world.rgb_camera_sensor.DISPLAY_HEIGHT
                 world.rgb_camera_sensor.render(
                     display, pos=(disp_w - pip_w - 10, disp_h - pip_h - 10)
                 )
@@ -208,6 +218,13 @@ def main():
         "--vcan",
         default=VCAN_CHANNEL,
         help=f"Virtual CAN interface name (default: {VCAN_CHANNEL})",
+    )
+    argparser.add_argument(
+        "--map",
+        metavar="NAME",
+        default=None,
+        help='CARLA map to load (e.g. "Town01", "Town10HD"). '
+             'If not set, the current world is used.',
     )
     args = argparser.parse_args()
 
