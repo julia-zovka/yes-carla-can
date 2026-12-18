@@ -12,6 +12,7 @@ VIDEO_STREAM="${VIDEO_STREAM:-}"
 MODEL="${MODEL:-}"
 MODEL_CONFIG="${MODEL_CONFIG:-}"
 TCP="${TCP:-0}"
+LEAD="${LEAD:-0}"
 SYNC="${SYNC:-0}"
 CARLA_QUALITY="${CARLA_QUALITY:-}"
 AVTP_DIR="${SCRIPT_DIR}/avtp_network"
@@ -20,7 +21,7 @@ LOGS_DIR="${SCRIPT_DIR}/traffic_logs"
 usage() {
     cat <<EOF
 Usage: $0 [-h|--help] [--dbc <path>] [--vcan <name>] [--map <name>] [--avtp] [--camera-rig <file>] [--video-stream <camera>]
-          [--model <name> [--model-config <json>]] [--sync] [--tcp]
+          [--model <name> [--model-config <json>]] [--sync] [--tcp] [--lead]
 
 Start the "Yes, CARLA CAN" simulation environment.
 
@@ -68,6 +69,11 @@ Options:
                   b2d (default), less-braking, faster, flow, fast-flow.
                   CARLA runs at Epic quality: TCP was trained on Epic images
                   and does not drive on the Low-quality render.
+  --lead          Drive with the LEAD model (TransFuser / py123d). Same as
+                  --avtp --camera-rig data/camera_rigs/lead.json --sync --model lead.
+                  Needs LEAD_CKPT (and LEAD_CODE_DIR if lead is not installed).
+                  CARLA runs at Epic quality. Press Y in the vehicle controls
+                  window to let LEAD drive.
   --model <name>  Driving model run by the decision engine in the vehicle
                   controls module (e.g. cruise). Press Y in the vehicle
                   controls window to engage it; braking disengages it.
@@ -90,6 +96,8 @@ Environment variables:
   TCP_CKPT              Path to tcp_b2d.ckpt (required by --tcp)
   TCP_PROFILE           TCP profile name, overridden by --tcp-profile (default: b2d)
   TCP_TUNING            A TCP tuning JSON file of your own (instead of a profile)
+  LEAD_CODE_DIR         LEAD repository checkout (optional if installed; used by --lead)
+  LEAD_CKPT             Path to LEAD checkpoint directory with config.yaml (required by --lead)
   VK_ICD_FILENAMES      Force a specific Vulkan ICD file (skips auto-detection)
 EOF
 }
@@ -109,6 +117,7 @@ while [[ $# -gt 0 ]]; do
         --tcp-profile) TCP_PROFILE="$2"; shift 2 ;;
         --sync) SYNC=1; shift ;;
         --tcp) TCP=1; shift ;;
+        --lead) LEAD=1; shift;;
         *) echo "Unknown argument: $1"; usage; exit 1 ;;
     esac
 done
@@ -120,6 +129,20 @@ if [[ "${TCP}" -eq 1 ]]; then
     MODEL=tcp
     CARLA_QUALITY="${CARLA_QUALITY:-Epic}"
     CAMERA_RIG="${CAMERA_RIG:-${SCRIPT_DIR}/data/camera_rigs/tcp.json}"
+fi
+
+if [[ "${TCP}" -eq 1 && "${LEAD}" -eq 1 ]]; then
+    echo "Error: --tcp and --lead cannot be used together."
+    exit 1
+fi
+
+if [[ "${LEAD}" -eq 1 ]]; then
+    # LEAD needs its cameras over AVTP, 20 Hz sync steps and its checkpoint dir.
+    AVTP=1
+    SYNC=1
+    MODEL=lead
+    CARLA_QUALITY="${CARLA_QUALITY:-Epic}"
+    CAMERA_RIG="${CAMERA_RIG:-${SCRIPT_DIR}/data/camera_rigs/lead.json}"
 fi
 
 if [[ "${MODEL}" == "tcp" && -z "${MODEL_CONFIG}" ]]; then
@@ -149,6 +172,25 @@ if [[ "${MODEL}" == "tcp" && -z "${MODEL_CONFIG}" ]]; then
     fi
     [[ -f "${TCP_TUNING}" ]] && TCP_TUNING="$(cd "$(dirname "${TCP_TUNING}")" && pwd)/$(basename "${TCP_TUNING}")"
     MODEL_CONFIG="${MODEL_CONFIG:-{\"code_dir\": \"${TCP_CODE_DIR}\", \"ckpt\": \"${TCP_CKPT}\", \"tuning\": \"${TCP_TUNING}\"}}"
+fi
+
+if [[ "${MODEL}" == "lead" && -z "${MODEL_CONFIG}" ]]; then
+    LEAD_CODE_DIR="${LEAD_CODE_DIR:-}"
+    LEAD_CKPT="${LEAD_CKPT:-}"
+    if [[ -z "${LEAD_CKPT}" || ! -f "${LEAD_CKPT}/config.yaml" ]]; then
+        echo "Error: --lead needs a checkpoint directory containing config.yaml. Set LEAD_CKPT, e.g.:"
+        echo "  export LEAD_CKPT=/path/to/checkpoints/visiononly_resnet34_v1.5.1/seed0"
+        exit 1
+    fi
+    LEAD_CKPT="$(cd "${LEAD_CKPT}" && pwd)"
+    if [[ -n "${LEAD_CODE_DIR}" ]]; then
+        if [[ ! -d "${LEAD_CODE_DIR}" ]]; then
+            echo "Error: LEAD_CODE_DIR directory not found: ${LEAD_CODE_DIR}"
+            exit 1
+        fi
+        LEAD_CODE_DIR="$(cd "${LEAD_CODE_DIR}" && pwd)"
+    fi
+    MODEL_CONFIG="{\"code_dir\": \"${LEAD_CODE_DIR}\", \"ckpt\": \"${LEAD_CKPT}\"${MAP:+, \"town\": \"${MAP}\"}}"
 fi
 
 if [[ -n "${VIDEO_STREAM}" && "${AVTP}" -ne 1 ]]; then

@@ -23,6 +23,7 @@ _FACTORIES: dict[str, Callable[[dict], DrivingModel]] = {}
 _MODULES = {
     "cruise": "autonomy.models.cruise",
     "tcp": "autonomy.models.tcp",
+    "lead": "autonomy.models.lead",
 }
 
 

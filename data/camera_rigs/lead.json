@@ -1,0 +1,23 @@
+{
+  "description": "LEAD (TransFuser / py123d) 6-camera surround rig from SensorRigConfig.",
+  "cameras": [
+    {"name": "rgb_2", "stream_id": "0xAABBCCDDEEFF0022",
+     "x": 0.25, "y": 0.00, "z": 2.25, "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
+     "width": 384, "height": 384, "fov": 60, "fps": 20},
+    {"name": "rgb_1", "stream_id": "0xAABBCCDDEEFF0021",
+     "x": 0.00, "y": -0.30, "z": 2.25, "roll": 0.0, "pitch": 0.0, "yaw": -57.5,
+     "width": 384, "height": 384, "fov": 60, "fps": 20},
+    {"name": "rgb_3", "stream_id": "0xAABBCCDDEEFF0023",
+     "x": 0.00, "y": 0.30, "z": 2.25, "roll": 0.0, "pitch": 0.0, "yaw": 57.5,
+     "width": 384, "height": 384, "fov": 60, "fps": 20},
+    {"name": "rgb_4", "stream_id": "0xAABBCCDDEEFF0024",
+     "x": -0.30, "y": 0.30, "z": 2.25, "roll": 0.0, "pitch": 0.0, "yaw": 122.5,
+     "width": 384, "height": 384, "fov": 60, "fps": 20},
+    {"name": "rgb_5", "stream_id": "0xAABBCCDDEEFF0025",
+     "x": -0.55, "y": 0.00, "z": 2.25, "roll": 0.0, "pitch": 0.0, "yaw": 180.0,
+     "width": 384, "height": 384, "fov": 60, "fps": 20},
+    {"name": "rgb_6", "stream_id": "0xAABBCCDDEEFF0026",
+     "x": -0.30, "y": -0.30, "z": 2.25, "roll": 0.0, "pitch": 0.0, "yaw": -122.5,
+     "width": 384, "height": 384, "fov": 60, "fps": 20}
+  ]
+}
