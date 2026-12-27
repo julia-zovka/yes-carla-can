@@ -78,9 +78,16 @@ if _PROJECT_ROOT not in sys.path:
 from avtp_network.avtp import (
     AVTP_ETHERTYPE,
     parse_mpegts_stream_packet,
+    parse_stream_id,
     splice_ts_payload,
 )
 from corruption import CorruptionTester, CorruptionMode
+
+try:
+    # Só é usado para resolver --target-stream por NOME de câmera.
+    from sensors.camera_rig import load_rig
+except Exception:
+    load_rig = None
 
 
 # ── Parâmetros da recepção/encaminhamento AVTP (sockets RAW) ──────────────
@@ -101,6 +108,24 @@ def parse_args():
     parser.add_argument("-o", "--out-interface", default="veth-cn",
                          help="Interface ligada ao SWITCH (br0), por onde os quadros "
                               "(limpos ou corrompidos) são reenviados (default: veth-cn)")
+
+    # ── Qual câmera atacar ────────────────────────────────────────────────
+    # Cada câmera do rig é um stream AVTP com o seu próprio stream_id. Sem
+    # isto, a corrupção/injeção valem para TODOS os streams. Com isto, só o
+    # stream alvo é adulterado; os outros passam intactos.
+    parser.add_argument("--target-stream", default=None,
+                         help="Stream a atacar: hex do stream_id (ex.: 0xAABBCCDDEEFF0011) "
+                              "ou nome da câmera (ex.: front; precisa de --camera-rig). "
+                              "Default: todos os streams.")
+    parser.add_argument("--camera-rig", default=None,
+                         help="JSON do rig de câmeras, usado para resolver NOMES de câmera "
+                              "(em --target-stream e --monitor-stream) para o stream_id.")
+    parser.add_argument("--monitor-stream", default="front",
+                         help="Câmera mostrada no ffplay/--output-dir quando NÃO há "
+                              "--target-stream: nome (via --camera-rig) ou hex. "
+                              "Default: front. Se não der pra resolver, usa a primeira "
+                              "câmera que aparecer. (Com --target-stream, o monitor segue "
+                              "a câmera atacada.)")
 
     # ── Parâmetros da corrupção (iguais aos do antigo --corrupt-test) ──────
     parser.add_argument("--corrupt-mode", choices=[m.value for m in CorruptionMode], default="syncbyte",
@@ -135,6 +160,74 @@ def parse_args():
     return parser.parse_args()
 
 
+class StreamState:
+    """Estado por stream AVTP — uma câmera do rig = um stream_id.
+
+    A sequência AVTP (byte 16), a detecção de rajada/I-frame, o molde de
+    injeção e a captura para replay são todos por stream: misturá-los entre
+    câmeras daria contagem de perdas e classificação de I-frame erradas."""
+
+    def __init__(self, stream_id, make_tester, is_target):
+        self.stream_id = stream_id
+        self.is_target = is_target              # este stream é alvo do ataque?
+        self.tester = make_tester()             # CorruptionTester próprio
+        self.last_sequence_num = None
+        self.packets_lost = 0
+        self.packets_corrupted = 0
+        self.last_raw_pkt = None                # molde de injeção desta câmera
+        self.last_arrival = 0.0                 # p/ escolher o stream mais recente
+        # Captura para replay (SIGHUP), independente da corrupção.
+        self.replay_last_arrival = None
+        self.replay_current_burst = []
+        self.last_completed_burst = []
+
+
+def _resolve_target_stream(args):
+    """Resolve --target-stream para um stream_id (int) ou None (todos)."""
+    raw = args.target_stream
+    if raw is None:
+        return None
+    # Hex/decimal direto?
+    try:
+        return int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+    except ValueError:
+        pass
+    # Senão, nome de câmera via rig.
+    if load_rig is None:
+        raise SystemExit("--target-stream por nome precisa de sensors.camera_rig, "
+                         "que não pôde ser importado.")
+    rig = load_rig(args.camera_rig)
+    for cam in rig:
+        if cam.name == raw:
+            return cam.stream_id
+    nomes = ", ".join(c.name for c in rig)
+    raise SystemExit(f"--target-stream '{raw}' não encontrado no rig (câmeras: {nomes}).")
+
+
+def _resolve_monitor_stream(args):
+    """Resolve --monitor-stream (hex ou nome) para um stream_id, ou None se
+    não der pra resolver (aí o monitor trava na primeira câmera vista).
+    Diferente de _resolve_target_stream, nunca aborta: é só preferência de
+    exibição, não o alvo do ataque."""
+    raw = args.monitor_stream
+    if not raw:
+        return None
+    try:
+        return int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+    except (ValueError, AttributeError):
+        pass
+    if load_rig is None:
+        return None
+    try:
+        rig = load_rig(args.camera_rig)
+    except Exception:
+        return None
+    for cam in rig:
+        if cam.name == raw:
+            return cam.stream_id
+    return None
+
+
 class CorruptedNode:
     def __init__(self, args):
         self.in_interface = args.in_interface
@@ -145,13 +238,27 @@ class CorruptedNode:
         # atomicamente, então o handler de sinal pode trocá-lo sem lock.
         self.corrupt_enabled = False
 
-        # O harness de corrupção é sempre construído; só é CHAMADO quando
-        # corrupt_enabled. Assim o liga/desliga não recria o estado de
-        # detecção de rajada.
-        self.tester = CorruptionTester(
-            gap_threshold=args.corrupt_gap_ms / 1000.0,
-            iframe_pkt_threshold=args.corrupt_iframe_threshold,
-            mode=CorruptionMode(args.corrupt_mode),
+        # Um CorruptionTester por stream (criado sob demanda em _stream_for).
+        # Guardamos os parâmetros e uma fábrica; o liga/desliga global
+        # (corrupt_enabled) não recria o estado de detecção de rajada de
+        # nenhum stream.
+        self._tester_mode = CorruptionMode(args.corrupt_mode)
+        self._tester_gap = args.corrupt_gap_ms / 1000.0
+        self._tester_iframe = args.corrupt_iframe_threshold
+
+        # Qual câmera atacar (None = todas). Os streams que não forem alvo
+        # passam intactos, mas continuam tendo perdas contadas.
+        self.target_stream = _resolve_target_stream(args)
+
+        # Um StreamState por stream_id visto. Streams sem stream_id legível
+        # caem num balde único com chave None.
+        self._streams: dict = {}
+
+        # (fábrica de tester usada por _stream_for)
+        self._make_tester = lambda: CorruptionTester(
+            gap_threshold=self._tester_gap,
+            iframe_pkt_threshold=self._tester_iframe,
+            mode=self._tester_mode,
             enabled=True,
         )
 
@@ -162,7 +269,6 @@ class CorruptedNode:
         self.inject_enabled = args.inject
         self.inject_interval_s = args.inject_interval_s
         self.packets_injected = 0
-        self._last_raw_pkt: bytes | None = None
         self._injector_thread = threading.Thread(target=self._injector_loop, daemon=True)
         self._injector_thread.start()
 
@@ -175,15 +281,11 @@ class CorruptedNode:
         self.replay_capture_enabled = args.replay_capture
         self.packets_replayed = 0
         self._replay_gap_threshold = 0.004  # 4ms, igual ao default do CorruptionTester
-        self._replay_last_arrival: float | None = None
-        self._replay_current_burst: list[bytes] = []
-        self._last_completed_burst: list[bytes] = []
 
         # Estatísticas
         self.packets_received = 0
         self.packets_forwarded = 0
         self.packets_corrupted = 0
-        self.last_sequence_num = None
         self.packets_lost = 0
         self.start_time = time.time()
 
@@ -199,6 +301,16 @@ class CorruptedNode:
             path = out_dir / f"forwarded_stream_{ts}.ts"
             self.out_file = open(path, "wb")
             print(f"  [i] Cópia em disco do stream encaminhado: {path.resolve()}")
+
+        # Qual stream o monitor (ffplay + --output-dir) acompanha:
+        #  - com --target-stream, segue a câmera atacada;
+        #  - sem ele, segue --monitor-stream (default: front), resolvido pelo
+        #    rig; se não der pra resolver, trava na primeira câmera vista.
+        # Em nenhum caso a janela/arquivo mistura vários streams num MPEG-TS só.
+        if self.target_stream is not None:
+            self._monitor_stream = self.target_stream
+        else:
+            self._monitor_stream = _resolve_monitor_stream(args)
 
         self.display = args.display
         self.ffplay_proc = None
@@ -254,6 +366,27 @@ class CorruptedNode:
     # Injeção de pacotes forjados
     # ------------------------------------------------------------------
 
+    def _stream_for(self, stream_id) -> "StreamState":
+        """StreamState deste stream_id, criado na primeira vez que é visto."""
+        st = self._streams.get(stream_id)
+        if st is None:
+            is_target = (self.target_stream is None
+                         or stream_id == self.target_stream)
+            st = StreamState(stream_id, self._make_tester, is_target)
+            self._streams[stream_id] = st
+        return st
+
+    def _injection_source(self) -> "StreamState | None":
+        """Stream cujo último quadro serve de molde para injeção: o alvo, se
+        definido e já visto; senão o stream que recebeu quadro mais recente."""
+        if self.target_stream is not None:
+            st = self._streams.get(self.target_stream)
+            return st if st and st.last_raw_pkt is not None else None
+        candidatos = [s for s in self._streams.values() if s.last_raw_pkt is not None]
+        if not candidatos:
+            return None
+        return max(candidatos, key=lambda s: s.last_arrival)
+
     def _injector_loop(self):
         """Roda numa thread própria: a cada inject_interval_s, se ligado e
         já houver um quadro legítimo pra servir de molde, injeta uma cópia
@@ -261,40 +394,54 @@ class CorruptedNode:
         que chegue, ela simplesmente acontece no intervalo configurado."""
         while self.running:
             time.sleep(self.inject_interval_s)
-            if self.inject_enabled and self._last_raw_pkt is not None:
-                self._inject_frame()
+            if not self.inject_enabled:
+                continue
+            src = self._injection_source()
+            if src is not None:
+                self._inject_frame(src)
 
-    def _inject_frame(self):
-        # Clona o último quadro legítimo (mesmo Ethernet/AVTP/CIP header,
-        # mesmo MAC de origem e stream_id) e desloca o sequence_num pra
-        # fora da ordem esperada — testa se quem consome (camera_autopilot)
+    def _inject_frame(self, st: "StreamState"):
+        # Clona o último quadro legítimo da câmera alvo (mesmo Ethernet/AVTP/
+        # CIP header, mesmo MAC de origem e stream_id) e desloca o
+        # sequence_num pra fora da ordem esperada — testa se quem consome
         # valida continuidade de sequência ou só decodifica cegamente
         # qualquer coisa com o stream_id certo.
-        forged = bytearray(self._last_raw_pkt)
+        forged = bytearray(st.last_raw_pkt)
         forged[16] = (forged[16] + 77) & 0xFF   # sequence_num do AVTP (byte 16)
         forged_pkt = bytes(forged)
-        self._forward(forged_pkt)
+        self._forward(forged_pkt, stream_id=st.stream_id)
         self.packets_injected += 1
-        
+
 
     # ------------------------------------------------------------------
     # Replay de rajada capturada
     # ------------------------------------------------------------------
 
-    def _capture_for_replay(self, pkt: bytes):
+    def _capture_for_replay(self, st: "StreamState", pkt: bytes):
         now = time.time()
-        if (self._replay_last_arrival is not None
-                and (now - self._replay_last_arrival) > self._replay_gap_threshold
-                and self._replay_current_burst):
-            # Gap > limiar: a rajada anterior terminou. Vira a "última
-            # rajada completa" disponível pra replay.
-            self._last_completed_burst = self._replay_current_burst
-            self._replay_current_burst = []
-        self._replay_last_arrival = now
-        self._replay_current_burst.append(pkt)
+        if (st.replay_last_arrival is not None
+                and (now - st.replay_last_arrival) > self._replay_gap_threshold
+                and st.replay_current_burst):
+            # Gap > limiar: a rajada anterior desta câmera terminou. Vira a
+            # "última rajada completa" dela, disponível pra replay.
+            st.last_completed_burst = st.replay_current_burst
+            st.replay_current_burst = []
+        st.replay_last_arrival = now
+        st.replay_current_burst.append(pkt)
+
+    def _replay_source_burst(self):
+        """(stream_id, rajada) a reenviar: a do alvo, se houver; senão a de
+        qualquer stream que já tenha uma rajada completa."""
+        if self.target_stream is not None:
+            st = self._streams.get(self.target_stream)
+            return (st.stream_id, list(st.last_completed_burst)) if st else (None, [])
+        for st in self._streams.values():
+            if st.last_completed_burst:
+                return st.stream_id, list(st.last_completed_burst)
+        return None, []
 
     def replay_last_burst(self, *_):
-        burst = list(self._last_completed_burst)
+        stream_id, burst = self._replay_source_burst()
         if not burst:
             print(f"\n[corrupted_node] {time.strftime('%H:%M:%S')} "
                   f"Replay pedido, mas ainda não há rajada completa capturada "
@@ -303,11 +450,11 @@ class CorruptedNode:
         print(f"\n[corrupted_node] {time.strftime('%H:%M:%S')} "
               f"Replay: reenviando rajada capturada ({len(burst)} pacotes, "
               f"mesmos sequence_num originais)...\n")
-        threading.Thread(target=self._do_replay, args=(burst,), daemon=True).start()
+        threading.Thread(target=self._do_replay, args=(burst, stream_id), daemon=True).start()
 
-    def _do_replay(self, burst: list[bytes]):
+    def _do_replay(self, burst: list[bytes], stream_id=None):
         for pkt in burst:
-            self._forward(pkt)
+            self._forward(pkt, stream_id=stream_id)
             self.packets_replayed += 1
             time.sleep(0.0003)  # aproxima o espaçamento intra-rajada real (sub-ms)
 
@@ -350,7 +497,18 @@ class CorruptedNode:
             except (BrokenPipeError, OSError):
                 pass
 
-    def _monitor(self, ts_data: bytes):
+    def _should_monitor(self, stream_id) -> bool:
+        if self._monitor_stream is None:
+            # Sem alvo: a primeira câmera vista vira a do monitor.
+            self._monitor_stream = stream_id
+            sid = f"0x{stream_id:016X}" if isinstance(stream_id, int) else str(stream_id)
+            print(f"  [i] monitor (ffplay/--output-dir) travado no stream {sid}")
+        return stream_id == self._monitor_stream
+
+    def _monitor(self, ts_data: bytes, stream_id=None):
+        # Só mostra/salva a câmera monitorada, pra não intercalar streams.
+        if not self._should_monitor(stream_id):
+            return
         if self.out_file:
             self.out_file.write(ts_data)
         if self.display and self._write_queue is not None:
@@ -373,35 +531,44 @@ class CorruptedNode:
             self._forward(raw_pkt)
             return
 
-        # Detecção de perda pelo sequence_num do AVTP (byte 16).
+        # Qual câmera é esta? Cada stream_id tem o seu próprio estado.
+        st = self._stream_for(parse_stream_id(raw_pkt))
+
+        # Detecção de perda pelo sequence_num do AVTP (byte 16), por stream:
+        # cada câmera numera a sua própria sequência.
         current_seq = raw_pkt[16]
-        if self.last_sequence_num is not None:
-            expected = (self.last_sequence_num + 1) & 0xFF
+        if st.last_sequence_num is not None:
+            expected = (st.last_sequence_num + 1) & 0xFF
             if current_seq != expected:
-                self.packets_lost += (current_seq - expected) & 0xFF
-        self.last_sequence_num = current_seq
+                lost = (current_seq - expected) & 0xFF
+                st.packets_lost += lost
+                self.packets_lost += lost
+        st.last_sequence_num = current_seq
         self.packets_received += 1
 
-        # Corrupção só quando LIGADO. maybe_corrupt decide, pelo tamanho da
-        # rajada, se este pacote é de I-frame; se for, splice_ts_payload
-        # REMONTA o pacote bruto com o TS adulterado no mesmo offset.
+        # Corrupção só quando LIGADO e só no stream alvo (ou em todos, se
+        # --target-stream não foi passado). maybe_corrupt usa a rajada DESTE
+        # stream para decidir se o pacote é de I-frame; se for,
+        # splice_ts_payload remonta o pacote bruto com o TS adulterado.
         forward_pkt = raw_pkt
-        if self.corrupt_enabled:
-            corrupted_ts, was_corrupted = self.tester.maybe_corrupt(ts_data)
+        if self.corrupt_enabled and st.is_target:
+            corrupted_ts, was_corrupted = st.tester.maybe_corrupt(ts_data)
             if was_corrupted:
                 forward_pkt = splice_ts_payload(raw_pkt, corrupted_ts)
                 ts_data = corrupted_ts
+                st.packets_corrupted += 1
                 self.packets_corrupted += 1
 
-        # Passa o ts_data já calculado (e já corrompido, se for o caso) pro forward 
-        self._forward(forward_pkt, ts_data)
+        # Passa o ts_data já calculado (e já corrompido, se for o caso) pro forward
+        self._forward(forward_pkt, ts_data, st.stream_id)
 
-        # Molde pra injeção: sempre o último quadro realmente encaminhado
-        self._last_raw_pkt = forward_pkt
+        # Molde pra injeção: o último quadro encaminhado desta câmera.
+        st.last_raw_pkt = forward_pkt
+        st.last_arrival = time.time()
 
-        # Captura pra replay, independente do estado da corrupção.
+        # Captura pra replay (por stream), independente do estado da corrupção.
         if self.replay_capture_enabled:
-            self._capture_for_replay(forward_pkt)
+            self._capture_for_replay(st, forward_pkt)
 
         if self.packets_received % 500 == 0:
             elapsed = time.time() - self.start_time
@@ -416,7 +583,7 @@ class CorruptedNode:
                   f" | perdas_RX={self.packets_lost:>4}"
                   f" | {rate:>5.0f} pkt/s")
 
-    def _forward(self, pkt: bytes, ts_data: bytes | None = None):
+    def _forward(self, pkt: bytes, ts_data: bytes | None = None, stream_id="__parse__"):
         if self.tx_sock is None:
             return
         try:
@@ -428,7 +595,8 @@ class CorruptedNode:
             # parse de fallback.
             monitor_ts = ts_data if ts_data is not None else parse_mpegts_stream_packet(pkt)
             if monitor_ts is not None:
-                self._monitor(monitor_ts)
+                sid = parse_stream_id(pkt) if stream_id == "__parse__" else stream_id
+                self._monitor(monitor_ts, sid)
 
             self.packets_forwarded += 1
         except OSError as e:
@@ -454,8 +622,10 @@ class CorruptedNode:
         print("=" * 65)
         print(f"  RX (sender) : {self.in_interface}")
         print(f"  TX (switch) : {self.out_interface}")
+        alvo = ("todos os streams" if self.target_stream is None
+                else f"0x{self.target_stream:016X}")
         print(f"  Corrupção   : {'LIGADA' if self.corrupt_enabled else 'desligada (pass-through)'}"
-              f"  |  modo={self.tester.mode.value}")
+              f"  |  modo={self._tester_mode.value}  |  alvo={alvo}")
         print(f"  Injeção     : {'LIGADA' if self.inject_enabled else 'desligada'}"
               f"  |  intervalo={self.inject_interval_s}s")
         print(f"  Replay-cap. : {'ligada' if self.replay_capture_enabled else 'desligada'}")
@@ -513,8 +683,12 @@ class CorruptedNode:
         print(f"  Perdas na recepção  : {self.packets_lost}")
         print(f"  Tempo               : {elapsed:.2f} s")
         print("=" * 65)
-        if self.packets_corrupted:
-            print(self.tester.summary())
+        for st in self._streams.values():
+            if st.packets_corrupted:
+                sid = "None" if st.stream_id is None else f"0x{st.stream_id:016X}"
+                print(f"\n  [stream {sid}] corrompidos={st.packets_corrupted}"
+                      f" | perdas={st.packets_lost}")
+                print(st.tester.summary())
 
 
 def main():

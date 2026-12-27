@@ -184,6 +184,9 @@ _out (copy)/
 candump*
 *.pcap
 
+# Collected CAN/AVTP traffic (per-run logs, captures)
+traffic_logs/
+
 output_stream*
-camera_autopilot.log
-corrupted_node.log
+
+avtp_network/logs/corrupted_node.log
